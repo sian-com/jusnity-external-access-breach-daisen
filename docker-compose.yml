@@ -1,4 +1,4 @@
-name: jusnity-lab-d220-main
+name: jusnity-lab-d220-solution
 
 services:
   db:
@@ -9,6 +9,8 @@ services:
       POSTGRES_PASSWORD: demo_pg_root_pass_change_me
     volumes:
       - ./db/init.sql:/docker-entrypoint-initdb.d/01_init.sql:ro
+    networks:
+      - backend
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U postgres -d lab_remote"]
       interval: 2s
@@ -22,9 +24,12 @@ services:
     depends_on:
       db:
         condition: service_healthy
-    # 構成上の穴：旧保守用にゲートウェイを通らない直通ポートがホスト側に開いたままになっている
-    ports:
-      - "127.0.0.1:${LAB_DIRECT_PORT:-25041}:8000"
+    # 直通ポートは廃止し、ゲートウェイからだけ届くようにする
+    expose:
+      - "8000"
+    networks:
+      - frontend
+      - backend
 
   gateway:
     image: nginx:1.27-alpine
@@ -34,3 +39,10 @@ services:
       - api
     ports:
       - "127.0.0.1:${LAB_PORT:-25040}:8080"
+    networks:
+      - frontend
+
+networks:
+  frontend:
+  backend:
+    internal: true

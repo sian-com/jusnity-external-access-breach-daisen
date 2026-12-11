@@ -1,7 +1,7 @@
 -- 外部接続ポータル演習用の架空データ（実在の組織・人物・製品とは無関係）
--- 脆弱構成（main）：アプリ接続ロールが SUPERUSER、権限表・アカウント状態・多要素の設定はあるが使われていない
+-- 修正構成（solution）：アプリ接続ロールは最小権限、共用・流出アカウントは切り離し、セッションはハッシュで保持
 
-CREATE ROLE portal_app WITH LOGIN SUPERUSER PASSWORD 'portal_app_demo_pass';
+CREATE ROLE portal_app WITH LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION PASSWORD 'portal_app_demo_pass';
 
 -- 外部接続（リモートアクセス）用アカウント
 CREATE TABLE remote_users (
@@ -23,7 +23,7 @@ CREATE TABLE remote_users (
 --   sato       : Lab-Sato-2026!    （顧客管理担当・在籍）
 --   suzuki     : Lab-Suzuki-2026!  （営業・在籍）
 --   vendor_old : Vendor-Old-2023   （委託先の旧保守アカウント・契約終了で無効化済みのはず）
---   lab_maint  : Maint-2024!       （共用の保守アカウント・パスワード流出済みの想定）
+--   lab_maint  : Maint-2024!       （共用の保守アカウント・パスワード流出済みの想定。solution では切り離し済み）
 INSERT INTO remote_users (user_id, username, display_name, role, status, is_shared, credential_compromised, password_hash, totp_secret) VALUES
     (1, 'yamada', '山田 太郎', 'sales', 'active', FALSE, FALSE,
      'pbkdf2_sha256$60000$a1b2c3d4e5f60718$3d151dad4b95421b692d24230bdef8c8461f8f6ef6bac2aa20ccd039658fc0ce', 'LABTOTPYAMADA234'),
@@ -33,20 +33,20 @@ INSERT INTO remote_users (user_id, username, display_name, role, status, is_shar
      'pbkdf2_sha256$60000$c3d4e5f60718293a$9348eeae80d27ad6dfde239621016c795c338f89dfc950d9e249ccbeff3772e4', 'LABTOTPSUZUKI234'),
     (4, 'vendor_old', '田中 次郎（委託先・契約終了）', 'maint', 'disabled', FALSE, FALSE,
      'pbkdf2_sha256$60000$d4e5f60718293a4b$166a35975b4eb91b70f7c896ff67c3e5ee550dd1556f9bd91441dd8023372737', 'LABTOTPVENDOROLD'),
-    (5, 'lab_maint', '共用保守アカウント', 'maint', 'active', TRUE, TRUE,
+    (5, 'lab_maint', '共用保守アカウント', 'maint', 'disabled', TRUE, TRUE,
      'pbkdf2_sha256$60000$e5f60718293a4b5c$e8e6bda39bd8946580a1a3626cde5f7836eb40bfcb90a62d7a5bc64569849770', NULL);
 
--- 接続セッション（main は平文トークン・有効期限なし）
+-- 接続セッション（トークンは SHA-256 で保持し、有効期限を必須で確認する）
 CREATE TABLE remote_sessions (
-    session_token TEXT PRIMARY KEY,
+    token_sha256 TEXT PRIMARY KEY CHECK (char_length(token_sha256) = 64),
     user_id INTEGER NOT NULL REFERENCES remote_users(user_id),
     created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
     expires_at TIMESTAMPTZ
 );
 
--- 契約終了した委託先アカウントのセッションが切り離されずに残っている
-INSERT INTO remote_sessions (session_token, user_id, created_at, expires_at) VALUES
-    ('sess_vendor_old_static_0001', 4, '2026-03-31T18:00:00+09:00', NULL);
+-- 契約終了した委託先アカウントの古いセッション（有効期限なし）。アプリ側でアカウント状態と期限を確認して拒否する
+INSERT INTO remote_sessions (token_sha256, user_id, created_at, expires_at) VALUES
+    ('0f85d95dff32f62ee89d865c8728996c0f113c26244b4e84a6a46dbc73e3f2f9', 4, '2026-03-31T18:00:00+09:00', NULL);
 
 -- 社内ファイル共有（接続後に見える社内サーバーの模型）
 CREATE TABLE file_shares (
@@ -60,7 +60,7 @@ INSERT INTO file_shares (share_code, title) VALUES
     ('hr', '従業員連絡先'),
     ('device_config', '外部接続装置の設定控え');
 
--- 役割ごとに使ってよい共有（main では定義だけあって参照されていない）
+-- 役割ごとに使ってよい共有（アプリがすべての社内共有の取得で参照する）
 CREATE TABLE share_permissions (
     role TEXT NOT NULL,
     share_code TEXT NOT NULL REFERENCES file_shares(share_code),
@@ -101,16 +101,18 @@ INSERT INTO customer_records (customer_code, full_name, phone, email, address) V
     ('CU-0002', '伊藤 健太', '090-0000-0032', 'kenta.ito@example.invalid', '東京都サンプル区2-2'),
     ('CU-0003', '渡辺 彩', '090-0000-0033', 'aya.watanabe@example.invalid', '東京都サンプル区3-3');
 
--- 外部接続の監視記録（main では作ってあるだけで何も記録されない）
+-- 外部接続の監視記録（パスワード・ワンタイムコード・セッショントークンは書かない）
 CREATE TABLE remote_access_events (
     event_id SERIAL PRIMARY KEY,
     occurred_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
-    username TEXT,
-    event_type TEXT NOT NULL,
-    decision TEXT NOT NULL,
-    reason TEXT NOT NULL,
-    resource_ref TEXT NOT NULL,
-    source_ip TEXT
+    username TEXT CHECK (username IS NULL OR char_length(username) <= 64),
+    event_type TEXT NOT NULL CHECK (event_type IN ('login', 'resource')),
+    decision TEXT NOT NULL CHECK (decision IN ('success', 'failure', 'locked', 'allowed', 'denied')),
+    reason TEXT NOT NULL CHECK (reason IN ('ok', 'unknown_user', 'account_disabled', 'bad_password', 'mfa_not_enrolled',
+                                           'mfa_required', 'mfa_invalid', 'lockout_threshold', 'account_locked',
+                                           'unauthenticated', 'forbidden')),
+    resource_ref TEXT NOT NULL CHECK (char_length(resource_ref) BETWEEN 1 AND 120),
+    source_ip TEXT CHECK (source_ip IS NULL OR char_length(source_ip) <= 64)
 );
 
 -- 内部の秘密値（アプリから読めてはいけない）
@@ -121,3 +123,23 @@ CREATE TABLE lab_admin_secrets (
 
 INSERT INTO lab_admin_secrets (secret_key, secret_value) VALUES
     ('gateway_admin_password', 'DUMMY_LAB_GW_ADMIN_SECRET_DO_NOT_EXPOSE');
+
+-- 最小権限：PUBLIC の既定権限を外し、アプリに必要な列と操作だけを与える
+REVOKE ALL ON SCHEMA public FROM PUBLIC;
+GRANT USAGE ON SCHEMA public TO portal_app;
+REVOKE ALL ON ALL TABLES IN SCHEMA public FROM PUBLIC;
+REVOKE ALL ON ALL SEQUENCES IN SCHEMA public FROM PUBLIC;
+
+GRANT SELECT (user_id, username, role, status, is_shared, credential_compromised, password_hash, totp_secret, failed_attempts, locked_until)
+    ON remote_users TO portal_app;
+GRANT UPDATE (failed_attempts, locked_until) ON remote_users TO portal_app;
+GRANT SELECT (token_sha256, user_id, expires_at), INSERT (token_sha256, user_id, expires_at) ON remote_sessions TO portal_app;
+GRANT SELECT (share_code, title) ON file_shares TO portal_app;
+GRANT SELECT (role, share_code) ON share_permissions TO portal_app;
+GRANT SELECT (file_id, share_code, file_name, content_text) ON share_files TO portal_app;
+GRANT SELECT (customer_code, full_name, phone, email, address) ON customer_records TO portal_app;
+
+-- 監視記録は追記（INSERT）のみ。アプリロールからの閲覧・改ざん・削除は拒否する
+GRANT INSERT (username, event_type, decision, reason, resource_ref, source_ip) ON remote_access_events TO portal_app;
+GRANT USAGE ON SEQUENCE remote_access_events_event_id_seq TO portal_app;
+-- lab_admin_secrets には何も与えない
