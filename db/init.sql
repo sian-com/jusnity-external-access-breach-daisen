@@ -15,7 +15,8 @@ CREATE TABLE remote_users (
     password_hash TEXT NOT NULL,
     totp_secret TEXT,
     failed_attempts INTEGER NOT NULL DEFAULT 0,
-    locked_until TIMESTAMPTZ
+    locked_until TIMESTAMPTZ,
+    last_totp_step BIGINT
 );
 
 -- パスワード（教材用・架空）
@@ -130,9 +131,9 @@ GRANT USAGE ON SCHEMA public TO portal_app;
 REVOKE ALL ON ALL TABLES IN SCHEMA public FROM PUBLIC;
 REVOKE ALL ON ALL SEQUENCES IN SCHEMA public FROM PUBLIC;
 
-GRANT SELECT (user_id, username, role, status, is_shared, credential_compromised, password_hash, totp_secret, failed_attempts, locked_until)
+GRANT SELECT (user_id, username, role, status, is_shared, credential_compromised, password_hash, totp_secret, failed_attempts, locked_until, last_totp_step)
     ON remote_users TO portal_app;
-GRANT UPDATE (failed_attempts, locked_until) ON remote_users TO portal_app;
+GRANT UPDATE (failed_attempts, locked_until, last_totp_step) ON remote_users TO portal_app;
 GRANT SELECT (token_sha256, user_id, expires_at), INSERT (token_sha256, user_id, expires_at) ON remote_sessions TO portal_app;
 GRANT SELECT (share_code, title) ON file_shares TO portal_app;
 GRANT SELECT (role, share_code) ON share_permissions TO portal_app;

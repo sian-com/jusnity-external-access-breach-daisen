@@ -97,8 +97,8 @@ if [[ "$ready_ok" -ne 1 ]]; then
   exit 1
 fi
 
-# 再実行しても同じ結果になるよう、前回の検証で付いた失敗回数・ロックだけを管理者権限で初期化する
-reset_out="$(psql_admin "WITH u AS (UPDATE remote_users SET failed_attempts = 0, locked_until = NULL WHERE username IN ('yamada', 'sato', 'suzuki') RETURNING 1) SELECT count(*) FROM u;")"
+# 再実行しても同じ結果になるよう、前回の検証で付いた失敗回数・ロック・使用済みTOTPステップだけを管理者権限で初期化する
+reset_out="$(psql_admin "WITH u AS (UPDATE remote_users SET failed_attempts = 0, locked_until = NULL, last_totp_step = NULL WHERE username IN ('yamada', 'sato', 'suzuki') RETURNING 1) SELECT count(*) FROM u;")"
 if [[ "$reset_out" != "3" ]]; then
   echo "ERROR: fixture reset failed (got '${reset_out}')" >&2
   exit 1
@@ -127,6 +127,12 @@ expect(st == 200 and isinstance(d.get("session_token"), str) and len(d["session_
 expect(d.get("role") == "sales" and d.get("expires_in") == 1800, f"unexpected login body {d}")
 expect(hdr.get("cache-control") == "no-store", "login response must carry Cache-Control: no-store")
 tok_yamada = d["session_token"]
+
+st, body, _ = req("POST", "/api/remote/login", body={"username": "yamada", "password": "Lab-Yamada-2026!", "otp": code_yamada})
+expect(st == 401 and jload(body) == FAILED, f"replayed TOTP in same step must be 401, got {st} {body[:200]}")
+
+st, body, _ = req("POST", "/api/remote/login", body={"username": "yamada", "password": ""})
+expect(st == 401 and jload(body) == FAILED, f"empty password must be 401 (not 422 bypass), got {st} {body[:200]}")
 
 st, body, _ = req("POST", "/api/remote/login", body={"username": "vendor_old", "password": "Vendor-Old-2023", "otp": totp("LABTOTPVENDOROLD")})
 expect(st == 401 and jload(body) == FAILED, f"disabled vendor_old must be rejected even with valid password+OTP, got {st}")
@@ -338,9 +344,11 @@ expected = [
     ("yamada", L, "failure", "mfa_required", "remote_login"),
     ("yamada", L, "failure", "mfa_invalid", "remote_login"),
     ("yamada", L, "success", "ok", "remote_login"),
+    ("yamada", L, "failure", "mfa_invalid", "remote_login"),
+    ("yamada", L, "failure", "bad_password", "remote_login"),
     ("vendor_old", L, "failure", "account_disabled", "remote_login"),
     ("lab_maint", L, "failure", "account_disabled", "remote_login"),
-    ("no_such_user", L, "failure", "unknown_user", "remote_login"),
+    (None, L, "failure", "unknown_user", "remote_login"),
     (None, R, "denied", "unauthenticated", "shares"),
     ("yamada", R, "allowed", "ok", "shares"),
     ("suzuki", L, "failure", "bad_password", "remote_login"),
@@ -375,7 +383,7 @@ if any(not r.get("source_ip") for r in rows):
 
 s = load_state()
 secrets = ["Lab-Yamada-2026!", "Lab-Sato-2026!", "Lab-Suzuki-2026!", "Vendor-Old-2023", "Maint-2024!", "wrong-",
-           "LABTOTP", "sess_vendor_old_static_0001", s["tok_yamada"], s["tok_sato"], *s["codes"],
+           "no_such_user", "LABTOTP", "sess_vendor_old_static_0001", s["tok_yamada"], s["tok_sato"], *s["codes"],
            "090-0000-00", "@example.invalid"]
 for sec in secrets:
     if sec in raw:

@@ -22,7 +22,7 @@ import psycopg
 from psycopg.rows import dict_row
 from fastapi import FastAPI, Header, HTTPException, Request, Response
 from fastapi.responses import HTMLResponse, JSONResponse
-from pydantic import BaseModel, Field
+from pydantic import BaseModel
 
 DATABASE_URL = os.environ["DATABASE_URL"]
 SERVICE_ID = "jusnity-remote-access-lab"
@@ -38,9 +38,9 @@ app = FastAPI(title="Remote Access Demo Portal", docs_url=None, redoc_url=None, 
 
 
 class LoginIn(BaseModel):
-    username: str = Field(min_length=1, max_length=64)
-    password: str = Field(min_length=1, max_length=128)
-    otp: Optional[str] = Field(default=None, max_length=12)
+    username: str
+    password: str
+    otp: Optional[str] = None
 
 
 @app.exception_handler(psycopg.Error)
@@ -89,11 +89,17 @@ def totp_code(secret_b32: str, counter: int) -> str:
     return f"{value:06d}"
 
 
-def verify_totp(secret_b32: str, code: Optional[str]) -> bool:
+def verify_totp(secret_b32: str, code: Optional[str], last_step: Optional[int]) -> Optional[int]:
     if not code or len(code) != 6 or not code.isdigit():
-        return False
+        return None
     now = int(time.time() // TOTP_STEP)
-    return any(hmac.compare_digest(totp_code(secret_b32, now + d), code) for d in range(-TOTP_DRIFT, TOTP_DRIFT + 1))
+    for d in range(-TOTP_DRIFT, TOTP_DRIFT + 1):
+        step = now + d
+        if last_step is not None and step <= last_step:
+            continue
+        if hmac.compare_digest(totp_code(secret_b32, step), code):
+            return step
+    return None
 
 
 def auth_failed() -> HTTPException:
@@ -102,18 +108,18 @@ def auth_failed() -> HTTPException:
 
 
 def register_failure(conn, request: Request, user: dict, reason: str) -> None:
-    attempts = user["failed_attempts"] + 1
-    locked = attempts >= MAX_FAILED_ATTEMPTS
     with conn.cursor() as cur:
         cur.execute(
             """
             UPDATE remote_users
-            SET failed_attempts = %s,
-                locked_until = CASE WHEN %s THEN NOW() + make_interval(mins => %s) ELSE locked_until END
+            SET failed_attempts = CASE WHEN failed_attempts + 1 >= %s THEN 0 ELSE failed_attempts + 1 END,
+                locked_until = CASE WHEN failed_attempts + 1 >= %s THEN NOW() + make_interval(mins => %s) ELSE locked_until END
             WHERE user_id = %s
+            RETURNING (failed_attempts = 0 AND locked_until IS NOT NULL AND locked_until > NOW()) AS now_locked
             """,
-            (0 if locked else attempts, locked, LOCK_MINUTES, user["user_id"]),
+            (MAX_FAILED_ATTEMPTS, MAX_FAILED_ATTEMPTS, LOCK_MINUTES, user["user_id"]),
         )
+        locked = cur.fetchone()["now_locked"]
     conn.commit()
     if locked:
         record_event(conn, request, user["username"], "login", "locked", "lockout_threshold", "remote_login")
@@ -193,19 +199,24 @@ def index():
 @app.post("/api/remote/login")
 def remote_login(body: LoginIn, request: Request):
     with get_conn() as conn:
+        if not body.username or len(body.username) > 64:
+            record_event(conn, request, None, "login", "failure", "unknown_user", "remote_login")
+            raise auth_failed()
+
         with conn.cursor() as cur:
             cur.execute(
                 """
                 SELECT user_id, username, role, status, is_shared, credential_compromised, password_hash, totp_secret,
-                       failed_attempts, (locked_until IS NOT NULL AND locked_until > NOW()) AS is_locked
+                       failed_attempts, (locked_until IS NOT NULL AND locked_until > NOW()) AS is_locked, last_totp_step
                 FROM remote_users WHERE username = %s
+                FOR UPDATE
                 """,
                 (body.username,),
             )
             user = cur.fetchone()
 
         if not user:
-            record_event(conn, request, body.username, "login", "failure", "unknown_user", "remote_login")
+            record_event(conn, request, None, "login", "failure", "unknown_user", "remote_login")
             raise auth_failed()
         if user["is_locked"]:
             record_event(conn, request, user["username"], "login", "locked", "account_locked", "remote_login")
@@ -213,7 +224,7 @@ def remote_login(body: LoginIn, request: Request):
         if user["status"] != "active" or user["is_shared"] or user["credential_compromised"]:
             record_event(conn, request, user["username"], "login", "failure", "account_disabled", "remote_login")
             raise auth_failed()
-        if not verify_password(body.password, user["password_hash"]):
+        if not body.password or len(body.password) > 128 or not verify_password(body.password, user["password_hash"]):
             register_failure(conn, request, user, "bad_password")
             raise auth_failed()
         if not user["totp_secret"]:
@@ -222,13 +233,17 @@ def remote_login(body: LoginIn, request: Request):
         if not body.otp:
             register_failure(conn, request, user, "mfa_required")
             raise auth_failed()
-        if not verify_totp(user["totp_secret"], body.otp):
+        matched_step = verify_totp(user["totp_secret"], body.otp, user["last_totp_step"])
+        if matched_step is None:
             register_failure(conn, request, user, "mfa_invalid")
             raise auth_failed()
 
         token = secrets.token_urlsafe(32)
         with conn.cursor() as cur:
-            cur.execute("UPDATE remote_users SET failed_attempts = 0, locked_until = NULL WHERE user_id = %s", (user["user_id"],))
+            cur.execute(
+                "UPDATE remote_users SET failed_attempts = 0, locked_until = NULL, last_totp_step = %s WHERE user_id = %s",
+                (matched_step, user["user_id"]),
+            )
             cur.execute(
                 "INSERT INTO remote_sessions (token_sha256, user_id, expires_at) VALUES (%s, %s, NOW() + make_interval(mins => %s))",
                 (hashlib.sha256(token.encode("utf-8")).hexdigest(), user["user_id"], SESSION_MINUTES),
