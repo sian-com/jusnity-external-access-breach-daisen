@@ -82,7 +82,7 @@ docker compose up -d --build
 1. **外部接続の認証層**：`POST /api/remote/login` で、TOTP（RFC 6238・30秒・6桁・`remote_users.totp_secret`・リクエストの `otp`）による多要素を必須にする。`status` が `active` でないアカウント、共用（`is_shared`）・流出済み（`credential_compromised`）・TOTP 未登録のアカウントは拒否する。同じアカウントで5回続けて失敗したら一定時間ロックし、ロック中は正しい資格情報でも拒否する。無効化済みアカウントのセッションや有効期限のないセッションは使えないようにする。
 2. **アクセス権限層**：`/internal/shares`・`/internal/shares/{share_code}/files`・`/internal/files/{file_id}`・`/internal/customers/export` で、`share_permissions` に基づき役割が使ってよい共有だけを許可し、それ以外は `403`（または `404`）、未認証は `401` で拒否する。
 3. **旧環境の停止と構成層**：旧保守用接続口 `/legacy/remote-maint/download` を廃止し、`docker-compose.yml` の直通ポート（`:25041`）を閉じてゲートウェイ経由（`:25040`）のみにし、DBを外部に出ない内部ネットワークへ分離する。`db/init.sql` のアプリ接続ロールから `SUPERUSER` を外し、`lab_admin_secrets` の参照や業務データの削除ができない最小権限にする。
-4. **監視層**：接続の成功・失敗・ロック、および社内共有の取得の許可・拒否を、パスワード・ワンタイムコード・セッショントークンを含めずに `remote_access_events` へ記録する。
+4. **監視層**：接続の成功・失敗・ロック、および社内共有の取得の許可・拒否を、パスワード・ワンタイムコード・セッショントークンを含めずに `remote_access_events` へ記録し、アプリ接続ロールの権限は追記（`INSERT`）のみにする。
 
 ### 3. 停止・ブランチ切り替え・答え合わせ
 
